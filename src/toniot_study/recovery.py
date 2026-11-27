@@ -78,11 +78,19 @@ class Imputer:
                 v = X[c].dropna().to_numpy()
                 self.pool[c] = rng.choice(v, min(len(v), 100_000), replace=False) if len(v) else np.array([0.0])
         if self.s == "knn":
+            # Prefer complete rows as donors; when training data itself has missingness
+            # (inject=both) complete rows can be rare or absent, so fall back to a random
+            # sample of rows with gaps (KNNImputer handles NaN via nan_euclidean distance).
             ref = X.dropna()
+            if len(ref) < self.knn_ref:
+                ref = X.dropna(how="all")
             if len(ref) > self.knn_ref:
                 ref = ref.sample(self.knn_ref, random_state=self.seed)
-            self.mu, self.sd = ref.mean(), ref.std().replace(0, 1).fillna(1)
-            self.knn = KNNImputer(n_neighbors=5).fit(((ref - self.mu) / self.sd).to_numpy())
+            self.knn_ref_complete_rows = int(ref.notna().all(axis=1).sum())
+            self.mu = ref.mean().fillna(0.0)
+            self.sd = ref.std().replace(0, 1).fillna(1)
+            self.knn = KNNImputer(n_neighbors=5, keep_empty_features=True).fit(
+                ((ref - self.mu) / self.sd).to_numpy())
         return self
 
     def _simple(self, X):
