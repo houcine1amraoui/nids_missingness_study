@@ -63,6 +63,7 @@ class ExpConfig:
     burst_window: int = 200
     class_weight: str | None = "balanced"
     drop_threshold: float = 0.5
+    min_eval_rows_major: int = 500       # classes with fewer eval rows are left out of macro_f1_major
 
     @classmethod
     def from_preset(cls, name, **kw):
@@ -89,12 +90,15 @@ def native_ok(model: str) -> bool:
     return model == "hgb" or (SK_NATIVE_TREES and model in ("dt", "rf"))
 
 
-def metrics(y_true: pd.Series, y_pred: np.ndarray, classes: list[str]) -> dict:
+def metrics(y_true: pd.Series, y_pred: np.ndarray, classes: list[str],
+            major: list[str] | None = None) -> dict:
     yt, yp = np.asarray(y_true), np.asarray(y_pred)
     bt, bp = (yt != "normal").astype(int), (yp != "normal").astype(int)
     pc = f1_score(yt, yp, labels=classes, average=None, zero_division=0)
     normal = bt == 0
+    maj = major or classes
     return {"macro_f1": f1_score(yt, yp, average="macro", zero_division=0),
+            "macro_f1_major": f1_score(yt, yp, labels=maj, average="macro", zero_division=0),
             "weighted_f1": f1_score(yt, yp, average="weighted", zero_division=0),
             "accuracy": accuracy_score(yt, yp),
             "binary_f1": f1_score(bt, bp, zero_division=0),
@@ -139,12 +143,15 @@ class Runner:
         self.ytr, self.yte = tr[TARGET].astype(str), te[TARGET].astype(str)
         self.ts_tr, self.ts_te = tr["ts"].to_numpy(), te["ts"].to_numpy()
         self.classes = sorted(self.ytr.unique())
+        vc = self.yte.value_counts()
+        self.major = [k for k in self.classes if vc.get(k, 0) >= c.min_eval_rows_major]
         o = np.argsort(self.ts_te, kind="stable")
         yo = self.yte.to_numpy()[o]
         same_prev = float((yo[1:] == yo[:-1]).mean()) if len(yo) > 1 else np.nan
         diag = {"split": c.split, "eval_on": c.eval_on, "n_train": len(tr), "n_eval": len(te),
                 "eval_pct_flows_whose_previous_flow_has_same_class": round(100 * same_prev, 2),
-                "eval_class_counts": self.yte.value_counts().to_dict()}
+                "eval_class_counts": self.yte.value_counts().to_dict(),
+                "major_classes_for_macro_f1_major": self.major}
         (self.out / "diagnostics.json").write_text(json.dumps(diag, indent=2))
         log(f"Temporal class clustering in eval set: {100 * same_prev:.1f}% of flows have a same-class "
             f"predecessor (high -> LOCF results are optimistic)")
@@ -247,8 +254,13 @@ class Runner:
                "test_rows_affected_pct": round(100 * float(mte.any(axis=1).mean()), 3),
                "n_features_used": Xte_t.shape[1], "dropped_features": "|".join(dropped),
                "fit_s": round(fit_s, 2), "eval_s": round(ev_s, 2)}
-        rec.update(metrics(self.yte, pred, self.classes))
-        for k in ("macro_f1", "weighted_f1", "accuracy", "binary_f1", "attack_recall", "normal_fpr"):
+        rec.update(metrics(self.yte, pred, self.classes, self.major))
+        if rate == 0 and strat == "median":
+            from sklearn.metrics import confusion_matrix
+            cm = pd.DataFrame(confusion_matrix(self.yte, pred, labels=self.classes),
+                              index=pd.Index(self.classes, name="true"), columns=self.classes)
+            cm.to_csv(self.out / f"confusion_clean_{c.split}_{inject}_{model}_seed{seed}.csv")
+        for k in ("macro_f1", "macro_f1_major", "weighted_f1", "accuracy", "binary_f1", "attack_recall", "normal_fpr"):
             rec[k] = round(float(rec[k]), 5)
         return rec
 
@@ -256,6 +268,9 @@ class Runner:
 # ----------------------------------------------------------------------
 # Summary, ranking, plots, report
 # ----------------------------------------------------------------------
+CONTEXT_STRATEGIES = {"locf"}  # use temporal neighbours -> reported separately
+
+
 def summarize(out_dir: str | Path):
     import matplotlib
     matplotlib.use("Agg")
@@ -264,7 +279,8 @@ def summarize(out_dir: str | Path):
 
     out = Path(out_dir)
     r = pd.read_csv(out / "results.csv").drop_duplicates(KEY, keep="last")
-    met = ["macro_f1", "binary_f1", "attack_recall", "normal_fpr", "weighted_f1"]
+    met = [m for m in ["macro_f1", "macro_f1_major", "binary_f1", "attack_recall", "normal_fpr",
+                       "weighted_f1"] if m in r.columns]
     g = r.groupby(["split", "inject", "model", "scenario", "strategy", "rate"])
     summ = g[met].agg(["mean", "std"])
     summ.columns = [f"{a}_{b}" for a, b in summ.columns]
@@ -283,6 +299,15 @@ def summarize(out_dir: str | Path):
     rank["rank"] = rank.groupby(["split", "inject", "model", "scenario"])["mean_macro_f1_over_rates"] \
         .rank(ascending=False, method="min")
     rank.to_csv(out / "ranking.csv", index=False)
+    cf = rank[~rank.strategy.isin(CONTEXT_STRATEGIES)].copy()
+    cf["rank"] = cf.groupby(["split", "inject", "model", "scenario"])["mean_macro_f1_over_rates"] \
+        .rank(ascending=False, method="min")
+    overall_cf = (cf.groupby(["split", "inject", "model", "strategy"])
+                  .agg(mean_rank=("rank", "mean"), mean_macro_f1=("mean_macro_f1_over_rates", "mean"),
+                       n_scenarios=("scenario", "nunique"))
+                  .reset_index().sort_values(["split", "inject", "model", "mean_rank"]))
+    overall_cf.to_csv(out / "ranking_overall_context_free.csv", index=False)
+    best_cf = cf[cf["rank"] == 1].sort_values(["split", "inject", "model", "scenario"])
     overall = (rank.groupby(["split", "inject", "model", "strategy"])
                .agg(mean_rank=("rank", "mean"), mean_macro_f1=("mean_macro_f1_over_rates", "mean"),
                     n_scenarios=("scenario", "nunique"))
@@ -330,9 +355,11 @@ def summarize(out_dir: str | Path):
          f"> Temporal class clustering of the evaluation set: "
          f"{diag.get('eval_pct_flows_whose_previous_flow_has_same_class', '?')}% of flows have a "
          "same-class predecessor in time. LOCF exploits this; read LOCF against hotdeck.\n",
-         "## Overall strategy ranking (mean rank across scenarios; macro-F1 averaged over rates > 0)",
-         md_table(overall),
-         "## Best strategy per scenario", md_table(best),
+         "## Strategy ranking WITHOUT temporal-context strategies (main result)",
+         "Mean rank across scenarios; macro-F1 averaged over rates > 0. LOCF excluded (see caveat).",
+         md_table(overall_cf),
+         "## Best context-free strategy per scenario", md_table(best_cf),
+         "## Ranking including LOCF (for reference only)", md_table(overall),
          "## Macro-F1 at 40% missing", md_table(at_t),
          "## Complete loss of one feature (rate 1.0)", md_table(fl_t),
          "## Degradation curves"] + [f"![{f}]({f})" for f in figs]
