@@ -99,11 +99,11 @@ python scripts/run_experiments.py --dataset "$STUDY/toniot_nf_cap50k.parquet" --
 ```
 | | |
 |---|---|
-| Scenarios | `mcar`, `mnar` (large conn counters more likely missing), `group:<conn,dns,ssl,http,weird>` (log record lost), `burst[:group]` (time-contiguous outage), `feature:<name>` (one feature; rate 1.0 = lost) |
-| Strategies | `mean`, `median`, `hotdeck`, `indicator`, `knn`, `locf`, `native` (HGB; DT/RF with sklearn ≥ 1.4), `drop_retrain` |
+| Scenarios | `mcar`, `mcar:<group>` (only that group's features), `mnar` (large conn counters more likely missing), `group:<conn,dns,ssl,http,weird>` (log record lost), `burst[:group]` (time-contiguous outage), `feature:<name>` (one feature; rate 1.0 = lost) |
+| Strategies | `mean`, `median`, `hotdeck`, `indicator`, `knn` (`knn_<N>` = N reference rows), `locf`, `native` (HGB; DT/RF with sklearn ≥ 1.4), `drop_retrain` |
 | Models | `dt`, `rf`, `hgb` (class_weight=balanced by default) |
-| Inject | `test` (clean training, missing at deployment; cached models), `both` (train + test) |
-| Presets | `quick`, `main`, `train_missing`; every list can be overridden (`--models hgb --seeds 0 1 ...`) |
+| Inject | `test` (clean training, missing at deployment; cached models), `both` (same rate in train + test), `train@<r>` (train at a fixed rate r, test at every rate) |
+| Presets | `quick`, `main`, `train_missing`, `sens_conn_mcar`, `sens_knn_ref`, `sens_mismatch`; every list can be overridden (`--models hgb --seeds 0 1 ...`) |
 
 Outputs: `results.csv` (one row per run; resumable), `summary.csv`, `ranking.csv`, `ranking_overall.csv`,
 `curves_*.png`, `diagnostics.json`, `EXPERIMENT_REPORT.md`.

@@ -2,6 +2,7 @@
 
 Scenarios (rate = target fraction of affected cells / rows):
   mcar            every cell independently missing with prob = rate
+  mcar:<g>        same, but only the features of group g (e.g. mcar:conn)
   feature:<f>     cells of one feature missing with prob = rate (rate 1.0 = feature lost)
   group:<g>       a fraction `rate` of flows lose every feature of group g (log record lost)
   burst[:<g>]     time-contiguous outages: blocks of `window` consecutive flows (in ts order)
@@ -36,7 +37,11 @@ def make_mask(name: str, rate: float, X: pd.DataFrame, ts: np.ndarray, group_of:
         return idx
 
     if kind == "mcar":
-        m = rng.random((n, len(cols))) < rate
+        if arg:  # mcar:<group> -> only that group's features (e.g. mcar:conn)
+            gi = group_idx(arg)
+            m[:, gi] = rng.random((n, len(gi))) < rate
+        else:
+            m = rng.random((n, len(cols))) < rate
     elif kind == "feature":
         if arg not in col_idx:
             raise ValueError(f"unknown feature {arg}")

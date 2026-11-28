@@ -3,12 +3,16 @@
 inject="test" : model trained on clean data, missingness only at deployment (test).
                 Models are cached and reused, so this mode is cheap.
 inject="both" : same mechanism applied to train and test; model retrained per run.
+inject="train@<r>" : training data gets the same scenario at a FIXED rate r (e.g. train@0.3),
+                test rate varies -> robustness when train and deployment rates differ.
+                One model per (scenario, strategy, model, seed), cached across test rates.
 
 Results are appended to results.csv (resumable: finished runs are skipped).
 """
 from __future__ import annotations
 
 import json
+import re
 import time
 import zlib
 from dataclasses import asdict, dataclass, field
@@ -23,7 +27,7 @@ from sklearn.tree import DecisionTreeClassifier
 
 from .features import KEY_FEATURES, LABEL, TARGET
 from .missingness import make_mask, apply_mask
-from .recovery import STRATEGIES, Encoder, Imputer
+from .recovery import STRATEGIES, Encoder, Imputer, parse_strategy
 
 SK_NATIVE_TREES = tuple(int(x) for x in sklearn.__version__.split(".")[:2]) >= (1, 4)
 
@@ -42,6 +46,35 @@ PRESETS = {
                           strategies=["median", "hotdeck", "indicator", "knn", "locf", "native"],
                           inject=["both"]),
 }
+PRESETS.update({
+    # Check 1: MCAR restricted to conn features (structural dns/ssl/http fields untouched)
+    "sens_conn_mcar": dict(models=["dt", "rf", "hgb"], seeds=[0, 1, 2],
+                           rates=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6], scenarios=["mcar:conn"],
+                           strategies=STRATEGIES, inject=["test"]),
+    # Check 2: KNN reference-set size
+    "sens_knn_ref": dict(models=["dt", "hgb"], seeds=[0],
+                         rates=[0.0, 0.2, 0.4, 0.6],
+                         scenarios=["mcar", "mcar:conn", "mnar", "feature:src_bytes"],
+                         strategies=["knn_500", "knn_2000", "knn_8000"], inject=["test"],
+                         feature_full_loss=True),
+    # Check 3: train at a fixed 30% missing rate, test at 0-60%
+    "sens_mismatch": dict(models=["dt", "hgb"], seeds=[0, 1, 2],
+                          rates=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+                          scenarios=["mcar", "mcar:conn", "group:conn"],
+                          strategies=["median", "hotdeck", "indicator", "knn", "native"],
+                          inject=["train@0.3"]),
+})
+
+
+def parse_inject(name: str) -> tuple[str, float | None]:
+    if name in ("test", "both"):
+        return name, None
+    m = re.fullmatch(r"train@([0-9.]+)", name)
+    if not m:
+        raise ValueError(f"inject must be test | both | train@<rate>, got {name!r}")
+    return "train_fixed", float(m.group(1))
+
+
 KEY = ["split", "inject", "model", "seed", "scenario", "rate", "strategy"]
 
 
@@ -125,6 +158,11 @@ class Runner:
             self.done = set(map(tuple, prev[KEY].astype(str).to_numpy()))
             log(f"Resuming: {len(self.done)} runs already in {self.res_path.name}")
         self.buffer: list[dict] = []
+        self._train_mask_key, self._train_mask = None, None
+        for s_ in cfg.strategies:
+            parse_strategy(s_)
+        for i_ in cfg.inject:
+            parse_inject(i_)
 
     def _load(self):
         c = self.cfg
@@ -202,10 +240,19 @@ class Runner:
                         mte = make_mask(scen, rate, self.Xte, self.ts_te, self.group_of, self.num,
                                         _rng(seed, scen, rate, 1), c.burst_window)
                         Xte_m = apply_mask(self.Xte, mte)
-                        if inject == "both":
+                        mode, r_train = parse_inject(inject)
+                        if mode == "both":
                             mtr = make_mask(scen, rate, self.Xtr, self.ts_tr, self.group_of, self.num,
                                             _rng(seed, scen, rate, 0), c.burst_window)
                             Xtr_m = apply_mask(self.Xtr, mtr)
+                        elif mode == "train_fixed":
+                            tk = (seed, scen, r_train)
+                            if self._train_mask_key != tk:
+                                mtr = make_mask(scen, r_train, self.Xtr, self.ts_tr, self.group_of,
+                                                self.num, _rng(seed, scen, r_train, 0), c.burst_window)
+                                self._train_mask = (mtr, apply_mask(self.Xtr, mtr))
+                                self._train_mask_key = tk
+                            mtr, Xtr_m = self._train_mask
                         else:
                             mtr, Xtr_m = None, self.Xtr
                         for model in c.models:
@@ -229,21 +276,37 @@ class Runner:
         c = self.cfg
         cols = list(self.enc.columns)
         dropped = []
+        mode, _ = parse_inject(inject)
         if strat == "drop_retrain":
-            ref = mtr if (inject == "both" and mtr is not None) else mte
+            ref = mtr if (mode == "both" and mtr is not None) else mte
             frac = ref.mean(axis=0)
             dropped = [col for col, f in zip(cols, frac) if f > c.drop_threshold]
             if len(dropped) == len(cols):  # nothing left to retrain on -> behave like median
                 dropped = ["ALL(fallback:median)"]
             else:
                 cols = [col for col in cols if col not in dropped]
-        imp = Imputer(strat, [x for x in self.cat if x in cols], c.knn_ref, seed).fit(Xtr_m[cols])
-        Xtr_t = imp.transform(Xtr_m[cols], self.ts_tr)
-        if inject == "test":
-            cache_key = (model, seed, tuple(cols), strat == "indicator")
+        base_strat, _ = parse_strategy(strat)
+        if mode == "train_fixed":
+            # imputer + model depend only on the (fixed) training mask -> cache both
+            pk = ("pair", inject, model, seed, scen, strat, tuple(cols))
+            if pk in self.cache:
+                imp, m = self.cache[pk]
+                fit_s = 0.0
+            else:
+                imp = Imputer(strat, [x for x in self.cat if x in cols], c.knn_ref, seed).fit(Xtr_m[cols])
+                Xtr_t = imp.transform(Xtr_m[cols], self.ts_tr)
+                m, fit_s = self._fit(model, seed, Xtr_t, self.ytr, None)
+                self.cache = {k: v for k, v in self.cache.items()
+                              if not (k[0] == "pair" and k[4] != scen)}  # keep memory bounded
+                self.cache[pk] = (imp, m)
         else:
-            cache_key = None
-        m, fit_s = self._fit(model, seed, Xtr_t, self.ytr, cache_key)
+            imp = Imputer(strat, [x for x in self.cat if x in cols], c.knn_ref, seed).fit(Xtr_m[cols])
+            Xtr_t = imp.transform(Xtr_m[cols], self.ts_tr)
+            if mode == "test":
+                cache_key = (model, seed, tuple(cols), base_strat == "indicator")
+            else:
+                cache_key = None
+            m, fit_s = self._fit(model, seed, Xtr_t, self.ytr, cache_key)
         t0 = time.time()
         Xte_t = imp.transform(Xte_m[cols], self.ts_te)
         pred = m.predict(Xte_t)

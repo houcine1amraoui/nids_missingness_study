@@ -30,8 +30,8 @@ def main():
     ap.add_argument("--scenarios", nargs="+",
                     help="mcar | mnar | group:<conn|dns|ssl|http|weird> | burst[:group] | feature:<name>")
     ap.add_argument("--strategies", nargs="+",
-                    choices=STRATEGIES)
-    ap.add_argument("--inject", nargs="+", choices=["test", "both"])
+                    help=f"{STRATEGIES} or knn_<N> (KNN with N reference rows)")
+    ap.add_argument("--inject", nargs="+", help="test | both | train@<rate> (e.g. train@0.3)")
     ap.add_argument("--max-train", type=int)
     ap.add_argument("--knn-ref", type=int)
     ap.add_argument("--burst-window", type=int)

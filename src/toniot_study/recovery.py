@@ -8,6 +8,7 @@ features as ordinal codes learned on train (unseen category -> -2). Injected mis
   hotdeck       random donor: each missing cell gets a random observed train value of that feature
   indicator     constant -999 + one 0/1 missing-indicator column per feature
   knn           KNNImputer(k=5) on standardised features, reference = train subsample
+                (knn_<N>: same with an N-row reference set, e.g. knn_10000)
   locf          last observation carried forward in time order (streaming); leftovers -> median.
                 CAUTION on TON_IoT: classes occupy separate time windows, so the previous flow is
                 usually the same class -> LOCF can pass class information; compare with hotdeck.
@@ -16,11 +17,23 @@ features as ordinal codes learned on train (unseen category -> -2). Injected mis
 """
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pandas as pd
 from sklearn.impute import KNNImputer
 
 STRATEGIES = ["mean", "median", "hotdeck", "indicator", "knn", "locf", "native", "drop_retrain"]
+
+
+def parse_strategy(name: str) -> tuple[str, int | None]:
+    """'knn_10000' -> ('knn', 10000): KNN with a 10,000-row reference set."""
+    m = re.fullmatch(r"knn_(\d+)", name)
+    if m:
+        return "knn", int(m.group(1))
+    if name not in STRATEGIES:
+        raise ValueError(f"unknown strategy {name!r}; valid: {STRATEGIES} or knn_<N>")
+    return name, None
 
 
 class Encoder:
@@ -54,10 +67,9 @@ class Imputer:
     """Fit on (possibly masked) encoded train; transform encoded matrices."""
 
     def __init__(self, strategy: str, cat_cols: list[str], knn_ref: int = 2000, seed: int = 0):
-        if strategy not in STRATEGIES:
-            raise ValueError(strategy)
-        self.s, self.cat = strategy, set(cat_cols)
-        self.knn_ref, self.seed = knn_ref, seed
+        base, n = parse_strategy(strategy)
+        self.s, self.cat = base, set(cat_cols)
+        self.knn_ref, self.seed = (n or knn_ref), seed
 
     def fit(self, X: pd.DataFrame):
         self.cols = list(X.columns)
